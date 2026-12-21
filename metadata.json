@@ -1,0 +1,6 @@
+{
+  "name": "Хроника — Планировщик медиа",
+  "description": "Персональный и портативный планировщик сериалов, фильмов, книг, игр и любых списков с выгрузкой одного файла для запуска с флешки.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

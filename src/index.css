@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-fern-50: #f2f7f0;
+  --color-fern-100: #e1ece0;
+  --color-fern-200: #c4dbc0;
+  --color-fern-300: #9bc195;
+  --color-fern-400: #72a36b;
+  --color-fern-500: #528249;
+  --color-fern-600: #426b3a;
+  --color-fern-700: #35572f;
+  --color-fern-800: #2c4627;
+  --color-fern-900: #243920;
+  --color-fern-950: #111d0f;
+
+  --color-slate-50: #f4f6f2;
+  --color-slate-100: #ebf0e8;
+  --color-slate-200: #d8e1d3;
+  --color-slate-300: #bdcab7;
+  --color-slate-400: #7c8e78;
+  --color-slate-500: #586955;
+  --color-slate-600: #42523f;
+  --color-slate-700: #2e3c2c;
+  --color-slate-800: #1f2c1d;
+  --color-slate-900: #141d13;
+  --color-slate-950: #0b110a;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    font-family: 'Manrope', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
