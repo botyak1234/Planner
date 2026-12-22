@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -51,7 +53,9 @@ async function startServer() {
   }
 
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`Khronika server listening on http://0.0.0.0:${port}`);
+    console.log(
+      `Khronika server listening on http://localhost:${port} (http://127.0.0.1:${port})`,
+    );
   });
 }
 

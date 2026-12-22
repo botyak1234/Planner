@@ -28,19 +28,24 @@ function getHttpStatusFromError(err: unknown): number | undefined {
   return undefined;
 }
 
-async function createInteractionWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+const RECOMMEND_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+
+async function createInteractionWithModelFallback<T>(
+  fn: (model: (typeof RECOMMEND_MODELS)[number]) => Promise<T>,
+): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let i = 0; i < RECOMMEND_MODELS.length; i += 1) {
+    const model = RECOMMEND_MODELS[i];
     try {
-      return await fn();
+      return await fn(model);
     } catch (err) {
       lastError = err;
       const status = getHttpStatusFromError(err);
       if (status && status >= 400 && status < 500 && status !== 429) {
         throw err;
       }
-      if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+      if (i < RECOMMEND_MODELS.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
       }
     }
   }
@@ -96,14 +101,14 @@ export async function generateMoodRecommendations(
   }
 
   try {
-    const interaction = await createInteractionWithRetry(() =>
+    const interaction = await createInteractionWithModelFallback((model) =>
       ai.interactions.create({
-        model: 'gemini-4-hydrogen',
+        model,
         input: promptLines.join('\n'),
         system_instruction: systemInstruction,
         store: false,
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
         },
         response_format: {
           type: 'text',
@@ -241,6 +246,12 @@ export async function generateMoodRecommendations(
       throw new RecommendationServiceError(
         429,
         'Превышен лимит запросов к сервису подбора. Попробуйте повторить через минуту.',
+      );
+    }
+    if (status === 503 || /high demand|UNAVAILABLE/i.test(errMsg)) {
+      throw new RecommendationServiceError(
+        503,
+        'Сервис подбора временно перегружен из-за высокого спроса. Попробуйте повторить через минуту.',
       );
     }
     throw new RecommendationServiceError(
