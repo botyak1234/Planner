@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Lock, LogIn, UserCheck, UserPlus } from 'lucide-react';
+import { Cloud, Lock, LogIn, UserCheck, UserPlus } from 'lucide-react';
+import { signInWithGoogle } from '../lib/firebase';
 import type { LocalUserAccount } from '../types/media';
 import {
   loadLocalUsers,
@@ -10,9 +11,10 @@ import {
 
 interface AuthScreenProps {
   onAuthenticated: (user: LocalUserAccount) => void;
+  onCloudAuthenticated?: () => void;
 }
 
-export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
+export function AuthScreen({ onAuthenticated, onCloudAuthenticated }: AuthScreenProps) {
   const existingUsers = loadLocalUsers();
   const [mode, setMode] = useState<'login' | 'register'>(
     existingUsers.length > 0 ? 'login' : 'register',
@@ -22,6 +24,29 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [cloudLoading, setCloudLoading] = useState(false);
+
+  const handleGoogleLogin = async () => {
+    setError('');
+    setCloudLoading(true);
+    try {
+      await signInWithGoogle();
+      onCloudAuthenticated?.();
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user') {
+        setError('Окно входа было закрыто. Попробуйте снова, чтобы включить облачную синхронизацию.');
+      } else if (code === 'auth/popup-blocked') {
+        setError('Браузер заблокировал всплывающее окно входа. Разрешите всплывающие окна или используйте локальный профиль.');
+      } else {
+        setError(
+          'Не удалось войти через Google. Вы можете повторить попытку или продолжить локально.',
+        );
+      }
+    } finally {
+      setCloudLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,9 +77,27 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             Хроника
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Локальный планировщик очереди просмотров и расчёта времени. Все профили хранятся
-            только на вашем устройстве.
+            Планировщик очереди просмотров и расчёта времени — с синхронизацией через
+            аккаунт или полностью локально для флешки.
           </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleGoogleLogin}
+          disabled={cloudLoading || loading}
+          className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-lg bg-fern-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-fern-700 disabled:opacity-60 dark:bg-fern-500 dark:hover:bg-fern-600"
+        >
+          <Cloud className="h-4 w-4 shrink-0" aria-hidden="true" />
+          {cloudLoading ? 'Выполняется вход...' : 'Войти через Google (синхронизация)'}
+        </button>
+
+        <div className="relative flex items-center py-0.5">
+          <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+          <span className="mx-3 shrink-0 text-xs font-medium text-slate-400 dark:text-slate-500">
+            или локальный профиль
+          </span>
+          <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
         </div>
 
         <div className="flex gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
@@ -110,7 +153,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             <input
               id="auth-username"
               type="text"
-              autoFocus
               autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -158,15 +200,15 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
           <button
             type="submit"
-            disabled={loading}
-            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-fern-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-fern-700 disabled:opacity-60 dark:bg-fern-500 dark:hover:bg-fern-600"
+            disabled={loading || cloudLoading}
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-fern-600 bg-white px-4 py-2.5 text-sm font-medium text-fern-700 transition-colors hover:bg-fern-50 disabled:opacity-60 dark:border-fern-500 dark:bg-slate-900 dark:text-fern-300 dark:hover:bg-slate-800"
           >
             <Lock className="h-4 w-4" aria-hidden="true" />
             {loading
               ? 'Проверка...'
               : mode === 'register'
                 ? 'Создать локальный профиль'
-                : 'Войти в профиль'}
+                : 'Войти локально'}
           </button>
         </form>
 
@@ -194,6 +236,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           <button
             type="button"
             onClick={() => onAuthenticated(loginAsGuest())}
+            disabled={loading || cloudLoading}
             className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-200 px-4 py-2.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
           >
             <UserCheck className="h-4 w-4" aria-hidden="true" />

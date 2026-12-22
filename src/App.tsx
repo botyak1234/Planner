@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   Archive,
   CalendarClock,
+  Cloud,
   Download,
   FolderCog,
   HardDrive,
@@ -24,6 +26,7 @@ import { LibraryView } from './components/LibraryView';
 import { PlannerView } from './components/PlannerView';
 import { PortableView } from './components/PortableView';
 import { DEFAULT_CATEGORIES, createSeedItems } from './data/defaults';
+import { auth, logOutFirebase } from './lib/firebase';
 import type {
   AppView,
   LocalUserAccount,
@@ -32,9 +35,11 @@ import type {
   MediaStatus,
 } from './types/media';
 import { clearActiveSession, getActiveUser } from './utils/auth';
+import { cloudApi } from './utils/cloudApi';
 import { generatePortableHtml } from './utils/portableHtml';
 import {
   generateId,
+  getPlannerStorageKey,
   loadInitialTheme,
   loadPlannerState,
   savePlannerState,
@@ -58,38 +63,121 @@ const MOBILE_SHORT_LABELS: Record<AppView, string> = {
   portable: 'Флешка',
 };
 
+interface ActiveIdentity {
+  mode: 'local' | 'cloud';
+  id: string;
+  displayName: string;
+}
+
+function readExistingLocalLibrary(): {
+  categories: MediaCategory[];
+  items: MediaItem[];
+} | null {
+  try {
+    const raw = localStorage.getItem(getPlannerStorageKey('guest'));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      categories?: MediaCategory[];
+      items?: MediaItem[];
+    };
+    if (!Array.isArray(parsed.items) || parsed.items.length === 0) return null;
+    return {
+      categories:
+        Array.isArray(parsed.categories) && parsed.categories.length > 0
+          ? parsed.categories
+          : DEFAULT_CATEGORIES,
+      items: parsed.items,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function PlannerShell({
-  user,
+  identity,
   onLogout,
 }: {
-  user: LocalUserAccount;
+  identity: ActiveIdentity;
   onLogout: () => void;
 }) {
+  const isCloud = identity.mode === 'cloud';
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadInitialTheme());
-  const [categories, setCategories] = useState<MediaCategory[]>(
-    () => loadPlannerState(user.id).categories,
+  const [categories, setCategories] = useState<MediaCategory[]>(() =>
+    isCloud ? DEFAULT_CATEGORIES : loadPlannerState(identity.id).categories,
   );
-  const [items, setItems] = useState<MediaItem[]>(
-    () => loadPlannerState(user.id).items,
+  const [items, setItems] = useState<MediaItem[]>(() =>
+    isCloud ? [] : loadPlannerState(identity.id).items,
   );
+  const [cloudLoading, setCloudLoading] = useState(isCloud);
   const [activeView, setActiveView] = useState<AppView>('active');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [itemModalOpen, setItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<MediaItem | null>(null);
   const [categoryModalOpen, setCategoryModalOpen] = useState(false);
-  const [storageError, setStorageError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [localMigrationCount, setLocalMigrationCount] = useState(0);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationBannerDismissed, setMigrationBannerDismissed] = useState(false);
 
   const [deletedUndo, setDeletedUndo] = useState<{
     item: MediaItem;
     timer: number;
   } | null>(null);
 
+  const latestItemsRef = useRef<MediaItem[]>(items);
+  latestItemsRef.current = items;
+
+  const refreshCloudLibrary = async () => {
+    const library = await cloudApi.getLibrary();
+    setCategories(library.categories.length > 0 ? library.categories : DEFAULT_CATEGORIES);
+    setItems(library.items);
+    setTheme(library.theme);
+  };
+
   useEffect(() => {
-    const loaded = loadPlannerState(user.id);
-    setCategories(loaded.categories);
-    setItems(loaded.items);
-  }, [user.id]);
+    let cancelled = false;
+    setActionError('');
+
+    if (isCloud) {
+      setCloudLoading(true);
+      const localBackup = readExistingLocalLibrary();
+      setLocalMigrationCount(localBackup ? localBackup.items.length : 0);
+      setMigrationBannerDismissed(false);
+
+      cloudApi
+        .getLibrary()
+        .then((library) => {
+          if (cancelled) return;
+          setCategories(
+            library.categories.length > 0 ? library.categories : DEFAULT_CATEGORIES,
+          );
+          setItems(library.items);
+          setTheme(library.theme);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось загрузить данные аккаунта. Попробуйте обновить страницу.',
+          );
+        })
+        .finally(() => {
+          if (!cancelled) setCloudLoading(false);
+        });
+    } else {
+      const loaded = loadPlannerState(identity.id);
+      setCategories(loaded.categories);
+      setItems(loaded.items);
+      setCloudLoading(false);
+      setLocalMigrationCount(0);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [identity.id, isCloud]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -102,13 +190,12 @@ function PlannerShell({
   }, [theme]);
 
   useEffect(() => {
-    const res = savePlannerState(categories, items, theme, user.id);
+    if (isCloud) return;
+    const res = savePlannerState(categories, items, theme, identity.id);
     if (!res.ok && res.error) {
-      setStorageError(res.error);
-    } else if (storageError) {
-      setStorageError('');
+      setActionError(res.error);
     }
-  }, [categories, items, theme, user.id, storageError]);
+  }, [categories, items, theme, identity.id, isCloud]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -130,119 +217,235 @@ function PlannerShell({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [itemModalOpen, categoryModalOpen]);
 
+  const reportError = (err: unknown, fallback: string) => {
+    setActionError(err instanceof Error && err.message ? err.message : fallback);
+  };
+
+  const handleToggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    const prev = theme;
+    setTheme(next);
+    if (isCloud) {
+      cloudApi.updateTheme(next).catch((err) => {
+        setTheme(prev);
+        reportError(err, 'Не удалось сохранить тему оформления.');
+      });
+    }
+  };
+
   const handleSaveItem = (
     data: Omit<MediaItem, 'id' | 'createdAt' | 'updatedAt' | 'queueOrder'> & {
       id?: string;
     },
   ) => {
+    setActionError('');
     const now = new Date().toISOString();
+    const prevItems = latestItemsRef.current;
+
     if (data.id) {
+      const targetId = data.id;
       setItems((prev) =>
         prev.map((it) =>
-          it.id === data.id
-            ? {
-                ...it,
-                ...data,
-                id: it.id,
-                updatedAt: now,
-              }
-            : it,
+          it.id === targetId ? { ...it, ...data, id: it.id, updatedAt: now } : it,
         ),
       );
+
+      if (isCloud) {
+        const { id: _ignored, ...payload } = data;
+        cloudApi
+          .updateItem(targetId, payload)
+          .then((saved) => {
+            setItems((prev) => prev.map((it) => (it.id === targetId ? saved : it)));
+          })
+          .catch((err) => {
+            setItems(prevItems);
+            reportError(err, 'Не удалось сохранить изменения в облаке.');
+          });
+      }
     } else {
       const nextOrder =
-        items.reduce((max, it) => Math.max(max, it.queueOrder), 0) + 1;
+        prevItems.reduce((max, it) => Math.max(max, it.queueOrder), 0) + 1;
+      const tempId = generateId('media');
       const created: MediaItem = {
         ...data,
-        id: generateId('media'),
+        id: tempId,
         queueOrder: nextOrder,
         createdAt: now,
         updatedAt: now,
       };
       setItems((prev) => [created, ...prev]);
+
+      if (isCloud) {
+        const { id: _ignored, ...payload } = data;
+        cloudApi
+          .createItem(payload)
+          .then((saved) => {
+            setItems((prev) => prev.map((it) => (it.id === tempId ? saved : it)));
+          })
+          .catch((err) => {
+            setItems(prevItems);
+            reportError(err, 'Не удалось добавить запись в облако.');
+          });
+      }
     }
   };
 
   const handleIncrementProgress = (id: string, delta: number) => {
+    const prevItems = latestItemsRef.current;
+    const target = prevItems.find((it) => it.id === id);
+    if (!target) return;
+
+    const nextRaw = Math.max(0, target.progress + delta);
+    const clamped = target.total > 0 ? Math.min(target.total, nextRaw) : nextRaw;
+    const reachedEnd = target.total > 0 && clamped >= target.total;
+    const nextStatus: MediaStatus = reachedEnd
+      ? 'completed'
+      : target.status === 'planned'
+        ? 'in_progress'
+        : target.status;
+    const nextCompletedAt = reachedEnd
+      ? target.completedAt || todayISO()
+      : target.completedAt;
     const now = new Date().toISOString();
+
     setItems((prev) =>
-      prev.map((it) => {
-        if (it.id !== id) return it;
-        const nextRaw = Math.max(0, it.progress + delta);
-        const clamped = it.total > 0 ? Math.min(it.total, nextRaw) : nextRaw;
-        const reachedEnd = it.total > 0 && clamped >= it.total;
-        return {
-          ...it,
-          progress: clamped,
-          status: reachedEnd
-            ? 'completed'
-            : it.status === 'planned'
-              ? 'in_progress'
-              : it.status,
-          completedAt: reachedEnd ? it.completedAt || todayISO() : it.completedAt,
-          updatedAt: now,
-        };
-      }),
+      prev.map((it) =>
+        it.id === id
+          ? {
+              ...it,
+              progress: clamped,
+              status: nextStatus,
+              completedAt: nextCompletedAt,
+              updatedAt: now,
+            }
+          : it,
+      ),
     );
+
+    if (isCloud) {
+      cloudApi
+        .patchItemProgress(id, {
+          progress: clamped,
+          status: nextStatus,
+          completedAt: nextCompletedAt ?? null,
+        })
+        .catch((err) => {
+          setItems(prevItems);
+          reportError(err, 'Не удалось обновить прогресс.');
+        });
+    }
   };
 
   const handleStatusChange = (id: string, status: MediaStatus) => {
+    const prevItems = latestItemsRef.current;
+    const target = prevItems.find((it) => it.id === id);
+    if (!target) return;
+
+    const nextProgress =
+      status === 'completed' && target.total > 0 ? target.total : target.progress;
+    const nextCompletedAt =
+      status === 'completed' ? target.completedAt || todayISO() : undefined;
     const now = new Date().toISOString();
+
     setItems((prev) =>
-      prev.map((it) => {
-        if (it.id !== id) return it;
-        return {
-          ...it,
-          status,
-          progress:
-            status === 'completed' && it.total > 0 ? it.total : it.progress,
-          completedAt:
-            status === 'completed' ? it.completedAt || todayISO() : undefined,
-          updatedAt: now,
-        };
-      }),
+      prev.map((it) =>
+        it.id === id
+          ? {
+              ...it,
+              status,
+              progress: nextProgress,
+              completedAt: nextCompletedAt,
+              updatedAt: now,
+            }
+          : it,
+      ),
     );
+
+    if (isCloud) {
+      cloudApi
+        .patchItemProgress(id, {
+          status,
+          progress: nextProgress,
+          completedAt: nextCompletedAt ?? null,
+        })
+        .catch((err) => {
+          setItems(prevItems);
+          reportError(err, 'Не удалось изменить статус записи.');
+        });
+    }
   };
 
   const handleReschedule = (id: string, plannedDate?: string) => {
+    const prevItems = latestItemsRef.current;
     const now = new Date().toISOString();
     setItems((prev) =>
-      prev.map((it) =>
-        it.id === id ? { ...it, plannedDate, updatedAt: now } : it,
-      ),
+      prev.map((it) => (it.id === id ? { ...it, plannedDate, updatedAt: now } : it)),
     );
+
+    if (isCloud) {
+      cloudApi
+        .patchItemProgress(id, { plannedDate: plannedDate ?? null })
+        .catch((err) => {
+          setItems(prevItems);
+          reportError(err, 'Не удалось изменить дату в плане.');
+        });
+    }
   };
 
   const handleBatchUpdateCovers = (updates: Record<string, string>) => {
+    const prevItems = latestItemsRef.current;
     const now = new Date().toISOString();
     setItems((prev) =>
       prev.map((it) =>
         updates[it.id] ? { ...it, coverUrl: updates[it.id], updatedAt: now } : it,
       ),
     );
+
+    if (isCloud && Object.keys(updates).length > 0) {
+      cloudApi.batchUpdateCovers(updates).catch((err) => {
+        setItems(prevItems);
+        reportError(err, 'Не удалось сохранить найденные обложки.');
+      });
+    }
   };
 
   const handleMoveQueue = (id: string, direction: 'up' | 'down') => {
-    setItems((prev) => {
-      const ordered = [...prev].sort((a, b) => a.queueOrder - b.queueOrder);
-      const idx = ordered.findIndex((i) => i.id === id);
-      if (idx === -1) return prev;
-      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (swapIdx < 0 || swapIdx >= ordered.length) return prev;
-      const temp = ordered[idx].queueOrder;
-      ordered[idx] = { ...ordered[idx], queueOrder: ordered[swapIdx].queueOrder };
-      ordered[swapIdx] = { ...ordered[swapIdx], queueOrder: temp };
-      return ordered;
-    });
+    const prevItems = latestItemsRef.current;
+    const ordered = [...prevItems].sort((a, b) => a.queueOrder - b.queueOrder);
+    const idx = ordered.findIndex((i) => i.id === id);
+    if (idx === -1) return;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= ordered.length) return;
+    const temp = ordered[idx].queueOrder;
+    ordered[idx] = { ...ordered[idx], queueOrder: ordered[swapIdx].queueOrder };
+    ordered[swapIdx] = { ...ordered[swapIdx], queueOrder: temp };
+    const reSorted = [...ordered].sort((a, b) => a.queueOrder - b.queueOrder);
+    setItems(reSorted);
+
+    if (isCloud) {
+      cloudApi.reorderQueue(reSorted.map((it) => it.id)).catch((err) => {
+        setItems(prevItems);
+        reportError(err, 'Не удалось сохранить порядок очереди.');
+      });
+    }
   };
 
   const handleDeleteItem = (id: string) => {
-    const target = items.find((i) => i.id === id);
+    const prevItems = latestItemsRef.current;
+    const target = prevItems.find((i) => i.id === id);
     if (!target) return;
     if (deletedUndo) {
       window.clearTimeout(deletedUndo.timer);
     }
     setItems((prev) => prev.filter((i) => i.id !== id));
+
+    if (isCloud) {
+      cloudApi.deleteItem(id).catch((err) => {
+        setItems(prevItems);
+        reportError(err, 'Не удалось удалить запись.');
+      });
+    }
+
     const timer = window.setTimeout(() => {
       setDeletedUndo(null);
     }, 6000);
@@ -252,22 +455,64 @@ function PlannerShell({
   const handleUndoDelete = () => {
     if (!deletedUndo) return;
     window.clearTimeout(deletedUndo.timer);
-    setItems((prev) => [deletedUndo.item, ...prev]);
+    const restored = deletedUndo.item;
+    setItems((prev) => [restored, ...prev]);
     setDeletedUndo(null);
+
+    if (isCloud) {
+      const {
+        id: _id,
+        createdAt: _c,
+        updatedAt: _u,
+        queueOrder: _q,
+        ...payload
+      } = restored;
+      cloudApi
+        .createItem(payload)
+        .then((saved) => {
+          setItems((prev) => prev.map((it) => (it.id === restored.id ? saved : it)));
+        })
+        .catch((err) => {
+          reportError(err, 'Не удалось восстановить удалённую запись.');
+        });
+    }
   };
 
   const handleAddCategory = (cat: MediaCategory) => {
+    const prevCats = categories;
     setCategories((prev) => [...prev, cat]);
+    if (isCloud) {
+      cloudApi.saveCategory(cat).catch((err) => {
+        setCategories(prevCats);
+        reportError(err, 'Не удалось сохранить категорию.');
+      });
+    }
   };
 
   const handleDeleteCategory = (id: string) => {
+    const prevCats = categories;
     setCategories((prev) => prev.filter((c) => c.id !== id));
+    if (isCloud) {
+      cloudApi.deleteCategory(id).catch((err) => {
+        setCategories(prevCats);
+        reportError(err, 'Не удалось удалить категорию.');
+      });
+    }
   };
 
   const handleImportDatabase = (
     data: { categories: MediaCategory[]; items: MediaItem[] },
     mode: 'merge' | 'replace',
   ) => {
+    if (isCloud) {
+      cloudApi
+        .importDatabase(data, mode)
+        .then(() => refreshCloudLibrary())
+        .catch((err) => {
+          reportError(err, 'Не удалось импортировать данные в аккаунт.');
+        });
+    }
+
     if (mode === 'replace') {
       setCategories(data.categories);
       setItems(data.items);
@@ -294,8 +539,46 @@ function PlannerShell({
     return { added: toAdd.length, total: nextItems.length };
   };
 
+  const handleMigrateLocalToCloud = async () => {
+    const localBackup = readExistingLocalLibrary();
+    if (!localBackup) return;
+    setMigrating(true);
+    setActionError('');
+    try {
+      await cloudApi.importDatabase(localBackup, 'merge');
+      await refreshCloudLibrary();
+      setMigrationBannerDismissed(true);
+    } catch (err) {
+      reportError(err, 'Не удалось перенести локальные записи.');
+    } finally {
+      setMigrating(false);
+    }
+  };
+
+  const handleResetToDemo = () => {
+    const demoCats = DEFAULT_CATEGORIES;
+    const demoItems = createSeedItems();
+    setCategories(demoCats);
+    setItems(demoItems);
+    if (isCloud) {
+      cloudApi
+        .importDatabase({ categories: demoCats, items: demoItems }, 'replace')
+        .then(() => refreshCloudLibrary())
+        .catch((err) => reportError(err, 'Не удалось сбросить библиотеку.'));
+    }
+  };
+
+  const handleClearAll = () => {
+    setItems([]);
+    if (isCloud) {
+      cloudApi
+        .importDatabase({ categories, items: [] }, 'replace')
+        .catch((err) => reportError(err, 'Не удалось очистить список.'));
+    }
+  };
+
   const handleQuickPortableDownload = () => {
-    const html = generatePortableHtml(categories, items, theme, user.displayName);
+    const html = generatePortableHtml(categories, items, theme, identity.displayName);
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -380,9 +663,13 @@ function PlannerShell({
         <div className="space-y-2 border-t border-slate-200 pt-4 dark:border-slate-800">
           <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
             <div className="flex min-w-0 items-center gap-2">
-              <User className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+              {isCloud ? (
+                <Cloud className="h-4 w-4 shrink-0 text-fern-600 dark:text-fern-400" aria-hidden="true" />
+              ) : (
+                <User className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+              )}
               <span className="truncate text-xs font-medium text-slate-700 dark:text-slate-200">
-                {user.displayName}
+                {identity.displayName}
               </span>
             </div>
             <button
@@ -407,7 +694,7 @@ function PlannerShell({
 
           <button
             type="button"
-            onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+            onClick={handleToggleTheme}
             className="flex w-full items-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             {theme === 'dark' ? (
@@ -497,7 +784,7 @@ function PlannerShell({
               </button>
               <button
                 type="button"
-                onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                onClick={handleToggleTheme}
                 className="flex min-h-[44px] w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 {theme === 'dark' ? (
@@ -513,7 +800,7 @@ function PlannerShell({
                 className="flex min-h-[44px] w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
-                Сменить профиль ({user.displayName})
+                Сменить профиль ({identity.displayName})
               </button>
             </div>
           </div>
@@ -522,7 +809,6 @@ function PlannerShell({
 
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Non-sticky on mobile to satisfy <=15% sticky viewport budget alongside bottom nav bar; sticky on desktop */}
         <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 py-2.5 sm:px-8 lg:sticky lg:top-0 lg:z-20 lg:py-3 lg:backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
@@ -565,106 +851,145 @@ function PlannerShell({
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-8 sm:pt-8 lg:pb-8">
-          {storageError && (
+          {actionError && (
             <div
               role="alert"
-              className="mb-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+              className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
             >
-              {storageError}
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError('')}
+                aria-label="Скрыть сообщение об ошибке"
+                className="shrink-0 rounded p-1 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           )}
 
-          {activeView === 'active' && (
-            <ActiveView
-              items={items}
-              categories={categories}
-              onIncrementProgress={handleIncrementProgress}
-              onMarkCompleted={(id) => handleStatusChange(id, 'completed')}
-              onStartItem={(id) => handleStatusChange(id, 'in_progress')}
-              onEditItem={(item) => {
-                setEditingItem(item);
-                setItemModalOpen(true);
-              }}
-              onQuickSaveItem={handleSaveItem}
-              onAddNew={() => {
-                setEditingItem(null);
-                setItemModalOpen(true);
-              }}
-            />
+          {isCloud && localMigrationCount > 0 && !migrationBannerDismissed && !cloudLoading && (
+            <div className="mb-5 flex flex-col gap-3 rounded-xl border border-fern-200 bg-fern-50/70 px-4 py-3 text-sm text-slate-800 sm:flex-row sm:items-center sm:justify-between dark:border-fern-900/60 dark:bg-fern-950/30 dark:text-slate-100">
+              <span>
+                На этом устройстве найдены локальные записи ({localMigrationCount}).
+                Можно объединить их с вашим аккаунтом.
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={migrating}
+                  onClick={handleMigrateLocalToCloud}
+                  className="min-h-[38px] rounded-lg bg-fern-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-fern-700 disabled:opacity-60"
+                >
+                  {migrating ? 'Перенос...' : 'Перенести в аккаунт'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMigrationBannerDismissed(true)}
+                  className="min-h-[38px] rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  Позже
+                </button>
+              </div>
+            </div>
           )}
 
-          {activeView === 'planner' && (
-            <PlannerView
-              items={items}
-              categories={categories}
-              onReschedule={handleReschedule}
-              onMoveQueue={handleMoveQueue}
-              onStartItem={(id) => handleStatusChange(id, 'in_progress')}
-              onEditItem={(item) => {
-                setEditingItem(item);
-                setItemModalOpen(true);
-              }}
-            />
-          )}
+          {cloudLoading ? (
+            <div className="rounded-xl border border-slate-200 bg-white px-6 py-14 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              Загружаем вашу библиотеку...
+            </div>
+          ) : (
+            <>
+              {activeView === 'active' && (
+                <ActiveView
+                  items={items}
+                  categories={categories}
+                  onIncrementProgress={handleIncrementProgress}
+                  onMarkCompleted={(id) => handleStatusChange(id, 'completed')}
+                  onStartItem={(id) => handleStatusChange(id, 'in_progress')}
+                  onEditItem={(item) => {
+                    setEditingItem(item);
+                    setItemModalOpen(true);
+                  }}
+                  onQuickSaveItem={handleSaveItem}
+                  onAddNew={() => {
+                    setEditingItem(null);
+                    setItemModalOpen(true);
+                  }}
+                />
+              )}
 
-          {activeView === 'library' && (
-            <LibraryView
-              mode="all"
-              items={items}
-              categories={categories}
-              onIncrementProgress={handleIncrementProgress}
-              onStatusChange={handleStatusChange}
-              onBatchUpdateCovers={handleBatchUpdateCovers}
-              onEditItem={(item) => {
-                setEditingItem(item);
-                setItemModalOpen(true);
-              }}
-              onDeleteItem={handleDeleteItem}
-              onAddNew={() => {
-                setEditingItem(null);
-                setItemModalOpen(true);
-              }}
-            />
-          )}
+              {activeView === 'planner' && (
+                <PlannerView
+                  items={items}
+                  categories={categories}
+                  onReschedule={handleReschedule}
+                  onMoveQueue={handleMoveQueue}
+                  onStartItem={(id) => handleStatusChange(id, 'in_progress')}
+                  onEditItem={(item) => {
+                    setEditingItem(item);
+                    setItemModalOpen(true);
+                  }}
+                />
+              )}
 
-          {activeView === 'completed' && (
-            <LibraryView
-              mode="completed"
-              items={items}
-              categories={categories}
-              onIncrementProgress={handleIncrementProgress}
-              onStatusChange={handleStatusChange}
-              onBatchUpdateCovers={handleBatchUpdateCovers}
-              onEditItem={(item) => {
-                setEditingItem(item);
-                setItemModalOpen(true);
-              }}
-              onDeleteItem={handleDeleteItem}
-              onAddNew={() => {
-                setEditingItem(null);
-                setItemModalOpen(true);
-              }}
-            />
-          )}
+              {activeView === 'library' && (
+                <LibraryView
+                  mode="all"
+                  items={items}
+                  categories={categories}
+                  onIncrementProgress={handleIncrementProgress}
+                  onStatusChange={handleStatusChange}
+                  onBatchUpdateCovers={handleBatchUpdateCovers}
+                  onEditItem={(item) => {
+                    setEditingItem(item);
+                    setItemModalOpen(true);
+                  }}
+                  onDeleteItem={handleDeleteItem}
+                  onAddNew={() => {
+                    setEditingItem(null);
+                    setItemModalOpen(true);
+                  }}
+                />
+              )}
 
-          {activeView === 'portable' && (
-            <PortableView
-              categories={categories}
-              items={items}
-              theme={theme}
-              ownerName={user.displayName}
-              onImportDatabase={handleImportDatabase}
-              onResetToDemo={() => {
-                setCategories(DEFAULT_CATEGORIES);
-                setItems(createSeedItems());
-              }}
-              onClearAll={() => setItems([])}
-            />
+              {activeView === 'completed' && (
+                <LibraryView
+                  mode="completed"
+                  items={items}
+                  categories={categories}
+                  onIncrementProgress={handleIncrementProgress}
+                  onStatusChange={handleStatusChange}
+                  onBatchUpdateCovers={handleBatchUpdateCovers}
+                  onEditItem={(item) => {
+                    setEditingItem(item);
+                    setItemModalOpen(true);
+                  }}
+                  onDeleteItem={handleDeleteItem}
+                  onAddNew={() => {
+                    setEditingItem(null);
+                    setItemModalOpen(true);
+                  }}
+                />
+              )}
+
+              {activeView === 'portable' && (
+                <PortableView
+                  categories={categories}
+                  items={items}
+                  theme={theme}
+                  ownerName={identity.displayName}
+                  onImportDatabase={handleImportDatabase}
+                  onResetToDemo={handleResetToDemo}
+                  onClearAll={handleClearAll}
+                />
+              )}
+            </>
           )}
         </main>
       </div>
 
-      {/* Fixed Mobile Bottom Navigation Bar (Natural Thumb Zone) */}
+      {/* Fixed Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Нижняя навигация"
         className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md lg:hidden dark:border-slate-800 dark:bg-slate-900/95"
@@ -737,20 +1062,60 @@ function PlannerShell({
 }
 
 export default function App() {
-  const [user, setUser] = useState<LocalUserAccount | null>(() => getActiveUser());
+  const [localUser, setLocalUser] = useState<LocalUserAccount | null>(() =>
+    getActiveUser(),
+  );
+  const [cloudIdentity, setCloudIdentity] = useState<ActiveIdentity | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        setCloudIdentity({
+          mode: 'cloud',
+          id: fbUser.uid,
+          displayName:
+            fbUser.displayName || fbUser.email?.split('@')[0] || 'Пользователь',
+        });
+      } else {
+        setCloudIdentity(null);
+      }
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const activeIdentity: ActiveIdentity | null =
+    cloudIdentity ??
+    (localUser
+      ? { mode: 'local', id: localUser.id, displayName: localUser.displayName }
+      : null);
+
+  if (!authReady && !localUser) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+        Загрузка...
+      </div>
+    );
+  }
 
   return (
     <ErrorBoundary>
-      {user ? (
+      {activeIdentity ? (
         <PlannerShell
-          user={user}
+          identity={activeIdentity}
           onLogout={() => {
-            clearActiveSession();
-            setUser(null);
+            if (activeIdentity.mode === 'cloud') {
+              void logOutFirebase();
+              setCloudIdentity(null);
+            } else {
+              clearActiveSession();
+              setLocalUser(null);
+            }
           }}
         />
       ) : (
-        <AuthScreen onAuthenticated={(u) => setUser(u)} />
+        <AuthScreen onAuthenticated={(u) => setLocalUser(u)} />
       )}
     </ErrorBoundary>
   );
